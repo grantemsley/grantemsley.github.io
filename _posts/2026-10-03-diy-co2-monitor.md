@@ -149,9 +149,19 @@ esp8266:
   board: d1_mini
 
 i2c:
+  id: bus_a
   sda: GPIO4   # D2
   scl: GPIO5   # D1
   frequency: 100kHz
+
+globals:
+  # When measuring last (re)started: at boot, or at the end of a calibration
+  - id: frc_measuring_since
+    type: uint32_t
+    initial_value: '0'
+  - id: frc_pre_reading
+    type: int
+    initial_value: '0'
 
 sensor:
   - platform: scd4x
@@ -161,23 +171,90 @@ sensor:
     altitude_compensation: 100m     # set to your own elevation
     update_interval: 60s
     co2:
+      id: scd41_co2
       name: CO2
     temperature:
       name: Temperature
     humidity:
       name: Humidity
 
+text_sensor:
+  - platform: template
+    id: frc_result
+    name: CO2 Calibration Result
+    entity_category: diagnostic
+    update_interval: never
+
 button:
   - platform: template
     name: Calibrate CO2 to 427 ppm
     entity_category: config
     on_press:
-      - scd4x.perform_forced_calibration:
-          value: 427
-          id: scd41
+      - script.execute: calibrate_co2
+
+script:
+  # Forced calibration done by hand (datasheet section 3.7.1), so it can read
+  # the sensor's reply. scd4x.perform_forced_calibration never does.
+  - id: calibrate_co2
+    mode: single
+    then:
+      - if:
+          condition:
+            lambda: 'return millis() - id(frc_measuring_since) < 180000;'
+          then:
+            - lambda: |-
+                id(frc_result).publish_state("Refused: needs 3 minutes of measuring first");
+          else:
+            # Stop periodic measurement
+            - lambda: |-
+                id(frc_pre_reading) = isnan(id(scd41_co2).state) ? -1 : (int) id(scd41_co2).state;
+                id(scd41).stop_poller();
+                const uint8_t stop[2] = {0x3F, 0x86};
+                id(bus_a)->write(0x62, stop, 2);
+            - delay: 500ms
+            # Send perform_forced_recalibration with the target ppm and its CRC
+            - lambda: |-
+                const uint16_t target = 427;
+                uint8_t cmd[5] = {0x36, 0x2F, (uint8_t) (target >> 8), (uint8_t) (target & 0xFF), 0xFF};
+                for (int i = 2; i < 4; i++) {
+                  cmd[4] ^= cmd[i];
+                  for (int b = 0; b < 8; b++) cmd[4] = (cmd[4] & 0x80) ? (cmd[4] << 1) ^ 0x31 : cmd[4] << 1;
+                }
+                if (id(bus_a)->write(0x62, cmd, 5) != i2c::ERROR_OK) id(frc_pre_reading) = -2;
+            - delay: 400ms
+            # Read the reply: 0xFFFF means rejected, anything else is the correction + 0x8000
+            - lambda: |-
+                char buf[96];
+                if (id(frc_pre_reading) == -2) {
+                  snprintf(buf, sizeof(buf), "FAILED: command not acknowledged");
+                } else {
+                  uint8_t r[3] = {0, 0, 0};
+                  uint8_t crc = 0xFF;
+                  bool ok = id(bus_a)->read(0x62, r, 3) == i2c::ERROR_OK;
+                  for (int i = 0; i < 2; i++) {
+                    crc ^= r[i];
+                    for (int b = 0; b < 8; b++) crc = (crc & 0x80) ? (crc << 1) ^ 0x31 : crc << 1;
+                  }
+                  uint16_t word = ((uint16_t) r[0] << 8) | r[1];
+                  if (!ok || crc != r[2]) {
+                    snprintf(buf, sizeof(buf), "FAILED: no valid reply from the sensor");
+                  } else if (word == 0xFFFF) {
+                    snprintf(buf, sizeof(buf), "FAILED: sensor rejected it, reading was %d ppm", id(frc_pre_reading));
+                  } else {
+                    snprintf(buf, sizeof(buf), "OK: correction %+d ppm, reading was %d ppm",
+                             (int) word - 0x8000, id(frc_pre_reading));
+                  }
+                }
+                ESP_LOGI("frc", "%s", buf);
+                id(frc_result).publish_state(buf);
+                // Start periodic measurement again
+                const uint8_t start[2] = {0x21, 0xB1};
+                id(bus_a)->write(0x62, start, 2);
+                id(frc_measuring_since) = millis();
+                id(scd41).start_poller();
 ```
 
-Automatic calibration is off, so the only thing correcting the baseline is the calibrate button. Altitude compensation matters because the sensor is measuring a concentration and air pressure changes with elevation.
+Automatic calibration is off, so the only thing correcting the baseline is the calibrate button. It runs a script instead of ESPHome's own calibration action, because that action never tells you whether the calibration worked (more on that under What's left). Altitude compensation matters because the sensor is measuring a concentration and air pressure changes with elevation.
 
 ## First power up
 
@@ -206,7 +283,7 @@ Setting forced calibration Co2 level 427 ppm
 Forced calibration complete
 ```
 
-The next readings were 439 and 432, settling toward 427. **Watch the log when you press the button if you want to be sure it worked.**
+The next readings were 439 and 432, settling toward 427.
 
 Two things I wondered about that the datasheet answers:
 
@@ -217,4 +294,12 @@ Two things I wondered about that the datasheet answers:
 
 The temperature offset is done. I left my most accurate thermometer about 15 cm from it overnight, in still air with the AC off and nobody in the room, and compared the two between 1 and 6 am. On ESPHome's default 4C offset it read 1.1C warm, and very steadily (between 0.9 and 1.2C the whole time). So the offset went up to 5.1C, and after the update it read 24.64C against the thermometer's 24.70C.
 
-That leaves the second calibration, once the 5 days are up on October 6th. Sensirion's sanity check for a finished build is temperature within 0.5C of a reference, CO2 noise under 20 ppm between readings, and a response to breath in under 60 seconds. It already passes the temperature and breath checks now, so the next check is just to make sure the soldering stress didn't affect anything.
+The second calibration is done too, but it took two tries.
+
+On October 16th I left it outside on its own for a few hours, then pressed the calibrate button four times over about two and a half minutes. Afterwards it read about 450 ppm outdoors instead of 427. Each calibration stops the sensor's measurements, recalibrates, and starts them up again, and the datasheet wants at least 3 minutes of uninterrupted measuring before a calibration. So every press after the first one calibrated against a reading taken right after a restart, not settled air, and the last press won.
+
+It also turns out the `Forced calibration complete` log line from my first calibration doesn't prove anything. ESPHome's calibration action sends the command but never reads the sensor's reply, which is either the correction it applied or `0xFFFF` if it rejected it. So I replaced the button's action with a script (it's in the config above) that sends the calibration command itself, reads the reply, and shows the result in Home Assistant. It also refuses a press within 3 minutes of startup or of the last calibration, so I can't stack them again.
+
+On October 18th I tried again: outside for several hours, one press. The result came back OK with a correction of -46 ppm (it was reading 468), and the next readings outdoors were 435, then 430. **Press it once, then leave it alone.**
+
+Sensirion's sanity check for a finished build is temperature within 0.5C of a reference, CO2 noise under 20 ppm between readings, and a response to breath in under 60 seconds. It passes the temperature and breath checks. I haven't measured the noise yet.
