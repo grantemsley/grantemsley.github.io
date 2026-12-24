@@ -1,5 +1,6 @@
 #!/bin/sh
-# Block commits that stage an image carrying GPS or camera metadata.
+# Block commits that stage an image carrying any EXIF, XMP, IPTC, ICC, comment or
+# text metadata, or data after the end of the image.
 #
 # Enable once per clone:   git config core.hooksPath .githooks
 # Clean an image first:    magick in.jpg -auto-orient -strip out.jpg
@@ -15,7 +16,9 @@ if [ -z "$exiftool" ]; then
     done
 fi
 
-images=$(git diff --cached --name-only --diff-filter=ACMR | grep -i -E '\.(jpe?g|png|gif|webp|heic|heif|tiff?|avif|bmp)$')
+# quotePath=false: git otherwise quotes non-ASCII names, and the closing quote
+# hides the extension from the grep.
+images=$(git -c core.quotePath=false diff --cached --name-only --diff-filter=ACMR | grep -i -E '\.(jpe?g|jfif|png|gif|webp|heic|heif|tiff?|avif|bmp)$')
 [ -z "$images" ] && exit 0
 
 if [ -z "$exiftool" ]; then
@@ -47,13 +50,18 @@ echo "$images" | {
         esac
         out=$("$exiftool" -q -q -m -a -G1 -s \
             '-*GPS*' -Make -Model '-*Lens*' '-*Serial*' '-*Owner*' -MakerNotes:all \
+            -EXIF:all -XMP:all -IPTC:all -Photoshop:all -ICC_Profile:all -Comment -Trailer \
+            -PNG:all --PNG:ImageWidth --PNG:ImageHeight --PNG:BitDepth --PNG:ColorType \
+            --PNG:Compression --PNG:Filter --PNG:Interlace --PNG:Palette --PNG:Transparency \
+            --PNG:Gamma --PNG:SRGBRendering --PNG:BackgroundColor --PNG:SignificantBits \
+            '--PNG:WhitePoint*' '--PNG:Red*' '--PNG:Green*' '--PNG:Blue*' '--PNG:Pixel*' \
             "$blob" 2>&1)
         rc=$?
         if [ $rc -ne 0 ] && [ -z "$out" ]; then
             out="(exiftool exited $rc)"
         fi
         if [ -n "$out" ]; then
-            echo "pre-commit: $f carries GPS/camera metadata:" >&2
+            echo "pre-commit: $f carries metadata:" >&2
             echo "$out" | sed 's/^/    /' >&2
             fail=1
         fi
